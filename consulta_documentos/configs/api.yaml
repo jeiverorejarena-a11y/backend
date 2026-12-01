@@ -1,18 +1,29 @@
 # Configuración de la API consulta_documentos (PÚBLICA, sin login).
 
 api:
-  # Orígenes permitidos para CORS. "*" mientras no exista el dominio de
-  # CloudFront; tras el primer deploy del frontend, reemplazar por la URL de
-  # CloudFront + http://localhost:5173 y redeployar.
+  # Orígenes permitidos para CORS: CloudFront de la web de consulta (prod)
+  # + Vite en local.
   cors_allow_origins:
-    - "*"
+    - "https://d2u1uk73g7pa04.cloudfront.net"
+    - "http://localhost:5173"
 
   # Throttling a nivel de stage (todas las rutas). Al ser pública, es la
-  # protección principal contra abuso por ahora.
+  # protección principal contra abuso. La portada hace 3 llamadas al cargar
+  # (filtros, estadísticas, trabajos), por eso el burst es mayor que el rate.
   throttling:
-    rate_limit: 5    # requests por segundo (steady-state)
-    burst_limit: 5   # pico máximo de requests concurrentes
+    rate_limit: 20   # requests por segundo (steady-state)
+    burst_limit: 40  # pico máximo de requests concurrentes
 
   # Lambda (API Gateway corta a los 29 s).
   timeout_seconds: 25
   memory_mb: 256
+
+# Límites anti-abuso para la descarga de PDF desde S3 (cada GB descargado cuesta).
+# Los históricos en Google Drive no cuentan: no generan costo en AWS.
+descargas:
+  mismo_archivo_segundos: 60   # misma IP + mismo trabajo: 1 descarga por minuto
+  por_ip_dia: 20               # descargas por IP al día (todos los archivos)
+  global_dia: 2000             # tope diario entre todos los usuarios (cortacircuitos)
+  # Correo que recibe la alerta cuando se alcanza el tope global. AWS envía un
+  # correo de confirmación de la suscripción la primera vez. Vacío = sin correo.
+  alert_email: "jeiver.orejarena@unipaz.edu.co"

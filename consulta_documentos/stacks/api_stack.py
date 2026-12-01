@@ -1,6 +1,7 @@
 """API Stack — consulta_documentos (REST API OpenAPI-driven, PÚBLICA).
 
-Crea la Lambda `hello` (ping a Aurora por Data API) y la API REST a partir de
+Crea la Lambda `api` (búsqueda, ficha, filtros y estadísticas sobre Aurora por
+Data API; /hello como health check) y la API REST a partir de
 `api/openapi.yaml` (SpecRestApi), sin authorizer, con CORS y throttling a nivel
 de stage.
 
@@ -17,9 +18,14 @@ from aws_cdk import (
     Stack,
     Tags,
     aws_apigateway as apigw,
+    aws_cloudwatch as cloudwatch,
+    aws_cloudwatch_actions as cw_actions,
+    aws_dynamodb as dynamodb,
     aws_iam as iam,
     aws_lambda as lambda_,
     aws_logs as logs,
+    aws_sns as sns,
+    aws_sns_subscriptions as subs,
     aws_ssm as ssm,
 )
 from constructs import Construct
@@ -27,10 +33,11 @@ from constructs import Construct
 from configs.env_resolver import prefixed_name, removal_config, ssm_param_name
 
 COMPONENT = "api-consulta"
+LAMBDA_DIR = Path(__file__).resolve().parent.parent / "source" / "lambda" / "api"
 
 
 class ApiStack(Stack):
-    """Lambda hello + REST API pública desde OpenAPI + throttling."""
+    """Lambda api + REST API pública desde OpenAPI + throttling."""
 
     def __init__(
         self,
@@ -43,6 +50,7 @@ class ApiStack(Stack):
         super().__init__(scope, construct_id, **kwargs)
 
         api_cfg = config["api"]
+        desc_cfg = config["descargas"]
         cors_origins = api_cfg["cors_allow_origins"]
         throttling = api_cfg["throttling"]
 
@@ -56,25 +64,42 @@ class ApiStack(Stack):
         db_name = ssm.StringParameter.value_for_string_parameter(
             self, ssm_param_name(env_name, "database", "db-name")
         )
+        # Bucket de PDFs (lo crea el stack de carga_documentos).
+        docs_bucket = ssm.StringParameter.value_for_string_parameter(
+            self, ssm_param_name(env_name, "documentos", "bucket-name")
+        )
 
-        # ── Lambda hello ───────────────────────────────────────────────────
-        fn_name = prefixed_name(env_name, "Unipaz-Consulta-Hello")
+        # ── Límites de descarga (DynamoDB, registros que expiran solos) ────
+        descargas_table = dynamodb.Table(
+            self,
+            "DescargasTable",
+            table_name=prefixed_name(env_name, "unipaz-repositorio-descargas"),
+            partition_key=dynamodb.Attribute(name="pk", type=dynamodb.AttributeType.STRING),
+            billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
+            time_to_live_attribute="expira",
+            encryption=dynamodb.TableEncryption.AWS_MANAGED,
+            removal_policy=removal_config(env_name),
+        )
+
+        # ── Lambda api (todas las rutas públicas) ──────────────────────────
+        fn_name = prefixed_name(env_name, "Unipaz-Consulta-Api")
         log_group = logs.LogGroup(
             self,
-            "HelloFnLogs",
+            "ApiFnLogs",
             log_group_name=f"/aws/lambda/{fn_name}",
             retention=logs.RetentionDays.ONE_MONTH,
             removal_policy=removal_config(env_name),
         )
         fn = lambda_.Function(
             self,
-            "HelloFn",
+            "ApiFn",
             function_name=fn_name,
+            description="API pública consulta_documentos (trabajos, filtros, estadísticas)",
             runtime=lambda_.Runtime.PYTHON_3_12,
             architecture=lambda_.Architecture.ARM_64,
             handler="handler.handler",
             code=lambda_.Code.from_asset(
-                "source/lambda/hello",
+                str(LAMBDA_DIR),
                 exclude=["__pycache__", "*.pyc", "test_*.py"],
             ),
             timeout=Duration.seconds(int(api_cfg["timeout_seconds"])),
@@ -85,8 +110,57 @@ class ApiStack(Stack):
                 "SECRET_ARN": secret_arn,
                 "DB_NAME": db_name,
                 "CORS_ORIGINS": ",".join(cors_origins),
+                "DOCS_BUCKET": docs_bucket,
+                "DESCARGAS_TABLE": descargas_table.table_name,
+                "MISMO_ARCHIVO_SEGUNDOS": str(int(desc_cfg["mismo_archivo_segundos"])),
+                "DESCARGAS_POR_IP_DIA": str(int(desc_cfg["por_ip_dia"])),
+                "DESCARGAS_GLOBAL_DIA": str(int(desc_cfg["global_dia"])),
             },
         )
+        # Solo escribir registros de límites (TransactWriteItems usa Put/Update).
+        fn.add_to_role_policy(
+            iam.PolicyStatement(
+                actions=["dynamodb:PutItem", "dynamodb:UpdateItem"],
+                resources=[descargas_table.table_arn],
+            )
+        )
+
+        # ── Alerta: tope global de descargas alcanzado ─────────────────────
+        alertas = sns.Topic(
+            self,
+            "AlertasTopic",
+            topic_name=prefixed_name(env_name, "unipaz-repositorio-alertas"),
+            display_name="Repositorio UNIPAZ - alertas",
+        )
+        if desc_cfg.get("alert_email"):
+            alertas.add_subscription(subs.EmailSubscription(desc_cfg["alert_email"]))
+        log_group.add_metric_filter(
+            "LimiteGlobalFilter",
+            metric_namespace="Unipaz/Repositorio",
+            metric_name="LimiteGlobalDescargas",
+            filter_pattern=logs.FilterPattern.literal("limite_global_alcanzado"),
+            metric_value="1",
+        )
+        alarma = cloudwatch.Alarm(
+            self,
+            "LimiteGlobalAlarm",
+            alarm_name=prefixed_name(env_name, "Unipaz-Descargas-LimiteGlobal"),
+            alarm_description=(
+                "Se alcanzó el tope diario global de descargas de PDF: las descargas "
+                "quedan suspendidas hasta la medianoche (hora Colombia). Revisar si es un ataque."
+            ),
+            metric=cloudwatch.Metric(
+                namespace="Unipaz/Repositorio",
+                metric_name="LimiteGlobalDescargas",
+                statistic="Sum",
+                period=Duration.minutes(5),
+            ),
+            threshold=1,
+            evaluation_periods=1,
+            comparison_operator=cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+            treat_missing_data=cloudwatch.TreatMissingData.NOT_BREACHING,
+        )
+        alarma.add_alarm_action(cw_actions.SnsAction(alertas))
 
         # IAM: Data API sobre el cluster + lectura del secreto.
         # TODO: cuando exista un usuario de solo lectura (database/secrets),
@@ -101,6 +175,13 @@ class ApiStack(Stack):
             iam.PolicyStatement(
                 actions=["secretsmanager:GetSecretValue"],
                 resources=[secret_arn],
+            )
+        )
+        # IAM: solo lectura de los PDF (firma de la URL temporal de descarga).
+        fn.add_to_role_policy(
+            iam.PolicyStatement(
+                actions=["s3:GetObject"],
+                resources=[f"arn:{self.partition}:s3:::{docs_bucket}/trabajos/*"],
             )
         )
 

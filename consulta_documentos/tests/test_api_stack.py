@@ -56,13 +56,25 @@ class ConsultaApiStackTest(unittest.TestCase):
                 gr[key]["responseParameters"],
             )
 
-    def test_stage_throttling_5_tps(self):
+    def test_all_routes_public_with_preflight(self):
+        for path in ("/hello", "/trabajos", "/trabajos/{id}", "/trabajos/{id}/descarga", "/filtros", "/estadisticas"):
+            self.assertIn(path, self.body["paths"], path)
+            self.assertNotIn("security", self.body["paths"][path]["get"], path)
+            self.assertIn("options", self.body["paths"][path], path)
+            integ = self.body["paths"][path]["get"]["x-amazon-apigateway-integration"]
+            self.assertEqual(integ["type"], "aws_proxy")
+
+    def test_only_get_methods(self):
+        for path, ops in self.body["paths"].items():
+            self.assertEqual(set(ops) - {"get", "options"}, set(), path)
+
+    def test_stage_throttling(self):
         self.t.has_resource_properties(
             "AWS::ApiGateway::Stage",
             {
                 "StageName": "prod",
                 "MethodSettings": Match.array_with(
-                    [Match.object_like({"ThrottlingRateLimit": 5, "ThrottlingBurstLimit": 5})]
+                    [Match.object_like({"ThrottlingRateLimit": 20, "ThrottlingBurstLimit": 40})]
                 ),
             },
         )
@@ -71,11 +83,77 @@ class ConsultaApiStackTest(unittest.TestCase):
         self.t.has_resource_properties(
             "AWS::Lambda::Function",
             {
-                "FunctionName": "prod-Unipaz-Consulta-Hello",
+                "FunctionName": "prod-Unipaz-Consulta-Api",
                 "Runtime": "python3.12",
                 "Architectures": ["arm64"],
             },
         )
+
+    def test_lambda_s3_read_only_on_pdf_prefix(self):
+        policies = json.dumps(self.t.find_resources("AWS::IAM::Policy"))
+        self.assertIn('"s3:GetObject"', policies)
+        self.assertIn("/trabajos/*", policies)
+        for forbidden in ("s3:PutObject", "s3:DeleteObject", '"s3:*"', "BatchExecuteStatement"):
+            self.assertNotIn(forbidden, policies)
+
+    def test_reads_docs_bucket_from_ssm(self):
+        params = self.t.find_parameters(
+            "*", {"Default": "/unipaz/prod/repositorio/documentos/bucket-name"}
+        )
+        self.assertEqual(len(params), 1)
+
+    def test_descargas_table_ttl_on_demand(self):
+        self.t.has_resource_properties(
+            "AWS::DynamoDB::Table",
+            {
+                "TableName": "prod-unipaz-repositorio-descargas",
+                "BillingMode": "PAY_PER_REQUEST",
+                "TimeToLiveSpecification": {"AttributeName": "expira", "Enabled": True},
+                "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+            },
+        )
+
+    def test_lambda_only_writes_descargas_table(self):
+        policies = json.dumps(self.t.find_resources("AWS::IAM::Policy"))
+        self.assertIn("dynamodb:PutItem", policies)
+        self.assertIn("dynamodb:UpdateItem", policies)
+        for forbidden in ("dynamodb:DeleteItem", "dynamodb:Scan", '"dynamodb:*"'):
+            self.assertNotIn(forbidden, policies)
+
+    def test_lambda_env_limits(self):
+        fn = next(
+            r for r in self.t.find_resources("AWS::Lambda::Function").values()
+            if r["Properties"].get("FunctionName") == "prod-Unipaz-Consulta-Api"
+        )
+        env = fn["Properties"]["Environment"]["Variables"]
+        self.assertEqual(env["MISMO_ARCHIVO_SEGUNDOS"], "60")
+        self.assertEqual(env["DESCARGAS_POR_IP_DIA"], "20")
+        self.assertEqual(env["DESCARGAS_GLOBAL_DIA"], "2000")
+        self.assertIn("DESCARGAS_TABLE", env)
+
+    def test_global_limit_alarm_emails(self):
+        self.t.has_resource_properties(
+            "AWS::Logs::MetricFilter",
+            {"FilterPattern": "limite_global_alcanzado"},
+        )
+        self.t.has_resource_properties(
+            "AWS::CloudWatch::Alarm",
+            {
+                "AlarmName": "prod-Unipaz-Descargas-LimiteGlobal",
+                "MetricName": "LimiteGlobalDescargas",
+                "Threshold": 1,
+                "TreatMissingData": "notBreaching",
+            },
+        )
+        self.t.has_resource_properties(
+            "AWS::SNS::Subscription",
+            {"Protocol": "email", "Endpoint": "jeiver.orejarena@unipaz.edu.co"},
+        )
+
+    def test_download_route_is_public_get(self):
+        ops = self.body["paths"]["/trabajos/{id}/descarga"]
+        self.assertEqual(set(ops), {"get", "options"})
+        self.assertNotIn("security", ops["get"])
 
     def test_reads_database_from_ssm(self):
         for name in (

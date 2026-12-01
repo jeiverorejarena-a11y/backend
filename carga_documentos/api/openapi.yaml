@@ -1,12 +1,14 @@
 openapi: "3.0.1"
 info:
   title: "Unipaz Repositorio - API carga_documentos"
-  version: "0.1.0"
+  version: "1.0.0"
   description: >
-    API para la carga de documentos al Repositorio Digital CDI UNIPAZ.
-    Todas las rutas (excepto el preflight OPTIONS) requieren un token de Cognito.
+    API para la carga de trabajos de grado al Repositorio Digital CDI UNIPAZ.
+    Todas las rutas (excepto el preflight OPTIONS) requieren un ID token de
+    Cognito. El PDF se sube directo a S3 con un POST prefirmado.
 
 # Placeholders (${...}) resueltos por CDK al importar la spec con SpecRestApi.
+# Las anclas YAML (&integ / *integ, &auth / *auth) evitan repetir bloques.
 components:
   securitySchemes:
     CognitoAuth:
@@ -20,22 +22,39 @@ components:
           - "${user_pool_arn}"
 
   schemas:
-    HelloResponse:
+    UploadUrlRequest:
+      type: object
+      required: [nombre_archivo, tamano_bytes]
+      properties:
+        nombre_archivo: { type: string }
+        tamano_bytes: { type: integer }
+    UploadUrlResponse:
       type: object
       properties:
-        message: { type: string }
-        service: { type: string }
-        user:
-          type: object
-          properties:
-            email: { type: string, nullable: true }
-            sub: { type: string, nullable: true }
-        database:
-          type: object
-          properties:
-            name: { type: string }
-            server_time: { type: string }
-            version: { type: string }
+        url: { type: string }
+        fields: { type: object, additionalProperties: { type: string } }
+        s3_key: { type: string }
+        expires_in: { type: integer }
+    TrabajoNuevo:
+      type: object
+      required: [escuela, programa, titulo, autores, anio, resumen, palabras_clave, s3_key]
+      properties:
+        escuela: { type: string }
+        programa: { type: string }
+        titulo: { type: string }
+        autores: { type: array, items: { type: string } }
+        anio: { type: integer }
+        resumen: { type: string }
+        palabras_clave: { type: string, description: "Separadas por coma" }
+        s3_key: { type: string }
+    TrabajoCreado:
+      type: object
+      properties:
+        id: { type: integer }
+        codigo: { type: string, nullable: true }
+        nivel: { type: string }
+        titulo: { type: string }
+        creado_en: { type: string }
     Error:
       type: object
       properties:
@@ -44,6 +63,7 @@ components:
           properties:
             code: { type: string }
             message: { type: string }
+            fields: { type: object, additionalProperties: { type: string } }
 
 # Respuestas que genera API Gateway (401 del authorizer, 429 de throttling,
 # 5xx propios) con headers CORS, para que el navegador vea el error real y no
@@ -61,39 +81,101 @@ x-amazon-apigateway-gateway-responses:
 paths:
   /hello:
     get:
-      summary: "Hola mundo autenticado: valida Cognito + conexión a Aurora"
-      security:
+      summary: "Health check autenticado: valida Cognito + conexión a Aurora"
+      security: &auth
         - CognitoAuth: []
-      x-amazon-apigateway-integration:
+      x-amazon-apigateway-integration: &integ
         type: "aws_proxy"
         httpMethod: "POST"
         uri: "arn:aws:apigateway:${region}:lambda:path/2015-03-31/functions/${lambda_arn}/invocations"
         passthroughBehavior: "when_no_match"
       responses:
+        "200": { description: "OK" }
+        "401": { description: "Token ausente o inválido" }
+    options:
+      summary: "CORS preflight"
+      x-amazon-apigateway-integration: *integ
+      responses:
+        "200": { description: "CORS preflight" }
+
+  /catalogo:
+    get:
+      summary: "Escuelas y programas válidos para el formulario + límites"
+      security: *auth
+      x-amazon-apigateway-integration: *integ
+      responses:
+        "200": { description: "Catálogo" }
+        "401": { description: "Token ausente o inválido" }
+    options:
+      summary: "CORS preflight"
+      x-amazon-apigateway-integration: *integ
+      responses:
+        "200": { description: "CORS preflight" }
+
+  /trabajos/upload-url:
+    post:
+      summary: "POST prefirmado de S3 para subir el PDF (5 minutos)"
+      security: *auth
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UploadUrlRequest" }
+      x-amazon-apigateway-integration: *integ
+      responses:
         "200":
-          description: "OK"
+          description: "URL y campos del POST prefirmado"
           content:
             application/json:
-              schema: { $ref: "#/components/schemas/HelloResponse" }
-        "401":
-          description: "Token ausente o inválido"
-        "503":
-          description: "La base de datos se está reanudando (auto-pause); reintentar"
+              schema: { $ref: "#/components/schemas/UploadUrlResponse" }
+        "400":
+          description: "Archivo no permitido"
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
-        "500":
-          description: "Error interno"
+        "401": { description: "Token ausente o inválido" }
+    options:
+      summary: "CORS preflight"
+      x-amazon-apigateway-integration: *integ
+      responses:
+        "200": { description: "CORS preflight" }
+
+  /trabajos:
+    get:
+      summary: "Últimos trabajos cargados desde esta UI (con enlace temporal al PDF)"
+      security: *auth
+      x-amazon-apigateway-integration: *integ
+      responses:
+        "200": { description: "Lista" }
+        "401": { description: "Token ausente o inválido" }
+    post:
+      summary: "Registra un trabajo de grado nuevo"
+      security: *auth
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/TrabajoNuevo" }
+      x-amazon-apigateway-integration: *integ
+      responses:
+        "201":
+          description: "Creado"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TrabajoCreado" }
+        "401": { description: "Token ausente o inválido" }
+        "409":
+          description: "El PDF ya fue registrado"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "422":
+          description: "Errores de validación por campo"
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
     options:
-      summary: "CORS preflight (manejado por la Lambda)"
-      x-amazon-apigateway-integration:
-        type: "aws_proxy"
-        httpMethod: "POST"
-        uri: "arn:aws:apigateway:${region}:lambda:path/2015-03-31/functions/${lambda_arn}/invocations"
-        passthroughBehavior: "when_no_match"
+      summary: "CORS preflight"
+      x-amazon-apigateway-integration: *integ
       responses:
-        "200":
-          description: "CORS preflight"
+        "200": { description: "CORS preflight" }

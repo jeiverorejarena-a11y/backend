@@ -1,25 +1,67 @@
 openapi: "3.0.1"
 info:
   title: "Unipaz Repositorio - API consulta_documentos"
-  version: "0.1.0"
+  version: "1.0.0"
   description: >
     API PÚBLICA para consultar el Repositorio Digital CDI UNIPAZ. No requiere
-    autenticación; protegida por throttling a nivel de stage.
+    autenticación; protegida por throttling a nivel de stage. Expone los
+    metadatos de los trabajos y el acceso a su documento (enlace de Drive o
+    descarga temporal del PDF en S3).
 
 # Placeholders (${...}) resueltos por CDK al importar la spec con SpecRestApi.
+# Las anclas YAML (&integ / *integ) evitan repetir la integración Lambda.
 components:
   schemas:
-    HelloResponse:
+    TrabajoResumen:
       type: object
       properties:
-        message: { type: string }
-        service: { type: string }
-        database:
+        id: { type: integer }
+        titulo: { type: string, nullable: true }
+        autor: { type: string, nullable: true }
+        anio: { type: integer, nullable: true }
+        escuela: { type: string, nullable: true }
+        programa: { type: string, nullable: true }
+        nivel: { type: string, nullable: true }
+        palabras_clave: { type: string, nullable: true }
+        resumen: { type: string, nullable: true }
+        resumen_truncado: { type: boolean, nullable: true }
+        tiene_documento: { type: boolean }
+    TrabajoPagina:
+      type: object
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/TrabajoResumen" }
+        total: { type: integer }
+        page: { type: integer }
+        page_size: { type: integer }
+        total_pages: { type: integer }
+    Trabajo:
+      type: object
+      properties:
+        id: { type: integer }
+        titulo: { type: string, nullable: true }
+        autor: { type: string, nullable: true }
+        anio: { type: integer, nullable: true }
+        escuela: { type: string, nullable: true }
+        programa: { type: string, nullable: true }
+        nivel: { type: string, nullable: true }
+        codigo: { type: string, nullable: true }
+        resumen: { type: string, nullable: true }
+        palabras_clave: { type: string, nullable: true }
+        creado_en: { type: string, nullable: true }
+        documento:
           type: object
+          nullable: true
+          description: "enlace = abrir url (Drive); descarga = pedir GET /trabajos/{id}/descarga"
           properties:
-            name: { type: string }
-            server_time: { type: string }
-            version: { type: string }
+            tipo: { type: string, enum: [enlace, descarga] }
+            url: { type: string }
+    Descarga:
+      type: object
+      properties:
+        url: { type: string }
+        expires_in: { type: integer }
     Error:
       type: object
       properties:
@@ -28,6 +70,7 @@ components:
           properties:
             code: { type: string }
             message: { type: string }
+            retry_after: { type: integer, description: "Segundos para reintentar (solo 429)" }
 
 # Respuestas que genera API Gateway (429 de throttling, 5xx propios) con
 # headers CORS, para que el navegador vea el error real y no un "error de CORS".
@@ -44,37 +87,133 @@ x-amazon-apigateway-gateway-responses:
 paths:
   /hello:
     get:
-      summary: "Hola mundo público: valida la conexión a Aurora"
-      x-amazon-apigateway-integration:
+      summary: "Health check: valida la conexión a Aurora"
+      x-amazon-apigateway-integration: &integ
         type: "aws_proxy"
         httpMethod: "POST"
         uri: "arn:aws:apigateway:${region}:lambda:path/2015-03-31/functions/${lambda_arn}/invocations"
         passthroughBehavior: "when_no_match"
       responses:
-        "200":
-          description: "OK"
-          content:
-            application/json:
-              schema: { $ref: "#/components/schemas/HelloResponse" }
-        "429":
-          description: "Throttling (límite de requests excedido)"
+        "200": { description: "OK" }
         "503":
           description: "La base de datos se está reanudando (auto-pause); reintentar"
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
-        "500":
-          description: "Error interno"
+    options:
+      summary: "CORS preflight"
+      x-amazon-apigateway-integration: *integ
+      responses:
+        "200": { description: "CORS preflight" }
+
+  /trabajos:
+    get:
+      summary: "Busca trabajos de grado (texto, escuela, programa, año, nivel) con paginación"
+      parameters:
+        - { name: q, in: query, required: false, schema: { type: string, maxLength: 200 } }
+        - { name: escuela, in: query, required: false, schema: { type: string } }
+        - { name: programa, in: query, required: false, schema: { type: string } }
+        - { name: anio, in: query, required: false, schema: { type: integer } }
+        - { name: nivel, in: query, required: false, schema: { type: string } }
+        - { name: page, in: query, required: false, schema: { type: integer, minimum: 1 } }
+        - { name: page_size, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 50 } }
+      x-amazon-apigateway-integration: *integ
+      responses:
+        "200":
+          description: "Página de resultados"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TrabajoPagina" }
+        "400":
+          description: "Parámetros inválidos"
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
     options:
-      summary: "CORS preflight (manejado por la Lambda)"
-      x-amazon-apigateway-integration:
-        type: "aws_proxy"
-        httpMethod: "POST"
-        uri: "arn:aws:apigateway:${region}:lambda:path/2015-03-31/functions/${lambda_arn}/invocations"
-        passthroughBehavior: "when_no_match"
+      summary: "CORS preflight"
+      x-amazon-apigateway-integration: *integ
+      responses:
+        "200": { description: "CORS preflight" }
+
+  /trabajos/{id}:
+    get:
+      summary: "Ficha de un trabajo de grado (solo metadatos)"
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer } }
+      x-amazon-apigateway-integration: *integ
       responses:
         "200":
-          description: "CORS preflight"
+          description: "Trabajo"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Trabajo" }
+        "404":
+          description: "No existe"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+    options:
+      summary: "CORS preflight"
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer } }
+      x-amazon-apigateway-integration: *integ
+      responses:
+        "200": { description: "CORS preflight" }
+
+  /trabajos/{id}/descarga:
+    get:
+      summary: "URL temporal (10 s) que descarga el PDF del trabajo desde S3 (con límites anti-abuso)"
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer } }
+      x-amazon-apigateway-integration: *integ
+      responses:
+        "200":
+          description: "URL de descarga"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Descarga" }
+        "404":
+          description: "El trabajo no tiene PDF en S3"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "429":
+          description: >
+            Límite anti-abuso: DESCARGA_REPETIDA (mismo archivo desde la misma IP
+            antes de 1 minuto), LIMITE_DIARIO (descargas por IP al día) o
+            DESCARGAS_SUSPENDIDAS (tope global diario) o DEMASIADAS_SOLICITUDES
+            (conflicto persistente por peticiones simultáneas). Incluye Retry-After.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+    options:
+      summary: "CORS preflight"
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer } }
+      x-amazon-apigateway-integration: *integ
+      responses:
+        "200": { description: "CORS preflight" }
+
+  /filtros:
+    get:
+      summary: "Escuelas con sus programas, años y niveles disponibles"
+      x-amazon-apigateway-integration: *integ
+      responses:
+        "200": { description: "Filtros" }
+    options:
+      summary: "CORS preflight"
+      x-amazon-apigateway-integration: *integ
+      responses:
+        "200": { description: "CORS preflight" }
+
+  /estadisticas:
+    get:
+      summary: "Cifras agregadas: totales, por escuela, programa, año y nivel"
+      x-amazon-apigateway-integration: *integ
+      responses:
+        "200": { description: "Estadísticas" }
+    options:
+      summary: "CORS preflight"
+      x-amazon-apigateway-integration: *integ
+      responses:
+        "200": { description: "CORS preflight" }
