@@ -194,6 +194,57 @@ paths:
       responses:
         "200": { description: "CORS preflight" }
 
+  /trabajos/{id}/abrir:
+    get:
+      summary: "Cuenta la apertura y redirige (302) al documento histórico en Google Drive"
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer } }
+        - { name: v, in: query, required: false, schema: { type: string }, description: "ID anónimo del visitante" }
+      x-amazon-apigateway-integration: *integ
+      responses:
+        "302": { description: "Redirección al documento en Drive" }
+        "404":
+          description: "El trabajo no tiene documento en Drive"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+    options:
+      summary: "CORS preflight"
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer } }
+      x-amazon-apigateway-integration: *integ
+      responses:
+        "200": { description: "CORS preflight" }
+
+  /metricas:
+    get:
+      summary: "Más consultados y más descargados (mes e histórico, top 10) y usuarios mensuales"
+      x-amazon-apigateway-integration: *integ
+      responses:
+        "200": { description: "Métricas de uso" }
+    options:
+      summary: "CORS preflight"
+      x-amazon-apigateway-integration: *integ
+      responses:
+        "200": { description: "CORS preflight" }
+
+  /metricas/visita:
+    post:
+      summary: "Registra una visita (sesión) del visitante anónimo"
+      requestBody:
+        required: false
+        content:
+          text/plain:
+            schema: { type: string, description: 'JSON {"v": "<uuid>"}' }
+      x-amazon-apigateway-integration: *integ
+      responses:
+        "204": { description: "Registrada (o ignorada si no es contable)" }
+    options:
+      summary: "CORS preflight"
+      x-amazon-apigateway-integration: *integ
+      responses:
+        "200": { description: "CORS preflight" }
+
   /filtros:
     get:
       summary: "Escuelas con sus programas, años y niveles disponibles"

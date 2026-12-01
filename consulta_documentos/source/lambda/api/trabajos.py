@@ -116,6 +116,28 @@ def detalle(trabajo_id: int) -> Optional[Dict[str, Any]]:
     return trabajo
 
 
+def por_ids(ids: List[int]) -> Dict[int, Dict[str, Any]]:
+    """Datos básicos de varios trabajos (para los rankings), indexados por id."""
+    ids = list(dict.fromkeys(int(i) for i in ids))[:50]
+    if not ids:
+        return {}
+    marcadores = ", ".join(f":i{n}" for n in range(len(ids)))
+    rows = db.query(
+        f"""
+        SELECT id, titulo, autor, anio, escuela, programa
+        FROM {TABLE} WHERE id IN ({marcadores})
+        """,
+        {f"i{n}": v for n, v in enumerate(ids)},
+    )
+    return {int(r["id"]): r for r in rows}
+
+
+def enlace_drive(trabajo_id: int) -> Optional[str]:
+    """Enlace de Drive validado del trabajo, o None."""
+    rows = db.query(f"SELECT link_drive FROM {TABLE} WHERE id = :id", {"id": trabajo_id})
+    return storage.enlace_drive(rows[0]["link_drive"]) if rows else None
+
+
 def archivo_s3(trabajo_id: int) -> Optional[Dict[str, Any]]:
     """Clave S3 y título del trabajo (para generar la descarga), o None si no tiene PDF en S3."""
     rows = db.query(

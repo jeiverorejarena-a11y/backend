@@ -30,7 +30,7 @@ from aws_cdk import (
 )
 from constructs import Construct
 
-from configs.env_resolver import prefixed_name, removal_config, ssm_param_name
+from configs.env_resolver import is_prod, prefixed_name, removal_config, ssm_param_name
 
 COMPONENT = "api-consulta"
 LAMBDA_DIR = Path(__file__).resolve().parent.parent / "source" / "lambda" / "api"
@@ -81,6 +81,30 @@ class ApiStack(Stack):
             removal_policy=removal_config(env_name),
         )
 
+        # ── Métricas de uso (contadores agregados; sin datos personales) ────
+        metricas_table = dynamodb.Table(
+            self,
+            "MetricasTable",
+            table_name=prefixed_name(env_name, "unipaz-repositorio-metricas"),
+            partition_key=dynamodb.Attribute(name="pk", type=dynamodb.AttributeType.STRING),
+            sort_key=dynamodb.Attribute(name="sk", type=dynamodb.AttributeType.STRING),
+            billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
+            time_to_live_attribute="expira",
+            encryption=dynamodb.TableEncryption.AWS_MANAGED,
+            # Histórico de métricas: se conserva (y con PITR en prod).
+            point_in_time_recovery_specification=dynamodb.PointInTimeRecoverySpecification(
+                point_in_time_recovery_enabled=is_prod(env_name)
+            ),
+            removal_policy=removal_config(env_name),
+        )
+        # Rankings: dentro de cada pk (p. ej. rank#vistas#2026-12), ordenados por n.
+        metricas_table.add_global_secondary_index(
+            index_name="por_n",
+            partition_key=dynamodb.Attribute(name="pk", type=dynamodb.AttributeType.STRING),
+            sort_key=dynamodb.Attribute(name="n", type=dynamodb.AttributeType.NUMBER),
+            projection_type=dynamodb.ProjectionType.KEYS_ONLY,
+        )
+
         # ── Lambda api (todas las rutas públicas) ──────────────────────────
         fn_name = prefixed_name(env_name, "Unipaz-Consulta-Api")
         log_group = logs.LogGroup(
@@ -115,7 +139,22 @@ class ApiStack(Stack):
                 "MISMO_ARCHIVO_SEGUNDOS": str(int(desc_cfg["mismo_archivo_segundos"])),
                 "DESCARGAS_POR_IP_DIA": str(int(desc_cfg["por_ip_dia"])),
                 "DESCARGAS_GLOBAL_DIA": str(int(desc_cfg["global_dia"])),
+                "METRICAS_TABLE": metricas_table.table_name,
+                "EVENTOS_POR_IP_DIA": str(int(config["metricas"]["eventos_por_ip_dia"])),
             },
+        )
+        # Métricas: escribir contadores y leer rankings/series. Sin borrado ni Scan.
+        fn.add_to_role_policy(
+            iam.PolicyStatement(
+                actions=[
+                    "dynamodb:PutItem",
+                    "dynamodb:UpdateItem",
+                    "dynamodb:GetItem",
+                    "dynamodb:BatchGetItem",
+                    "dynamodb:Query",
+                ],
+                resources=[metricas_table.table_arn, f"{metricas_table.table_arn}/index/por_n"],
+            )
         )
         # Solo escribir registros de límites (TransactWriteItems usa Put/Update).
         fn.add_to_role_policy(

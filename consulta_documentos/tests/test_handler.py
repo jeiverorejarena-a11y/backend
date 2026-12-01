@@ -29,10 +29,12 @@ os.environ.update(
 import db  # noqa: E402
 import handler  # noqa: E402
 import limites  # noqa: E402
+import metricas  # noqa: E402
 import storage  # noqa: E402
 import trabajos  # noqa: E402
 
 os.environ.setdefault("DESCARGAS_TABLE", "descargas")
+os.environ.setdefault("METRICAS_TABLE", "metricas")
 KEY = "trabajos/2026/12/" + "a" * 32 + ".pdf"
 DRIVE = "https://drive.google.com/file/d/1iHlsBtJVPyIDZPuQJqZyJEvFPv6gvEY9/view?usp%3Dsharing"
 
@@ -69,6 +71,8 @@ class BaseTest(unittest.TestCase):
         storage._client = self.s3
         # Límites siempre permiten (se prueban aparte en test_limites.py).
         limites._client = mock.Mock()
+        # Métricas sin datos (se prueban aparte en test_metricas.py).
+        metricas._client = mock.Mock(batch_get_item=mock.Mock(return_value={"Responses": {}}))
 
     def last_sql(self):
         return self.client.execute_statement.call_args.kwargs["sql"]

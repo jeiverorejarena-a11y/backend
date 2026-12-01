@@ -27,3 +27,9 @@ descargas:
   # Correo que recibe la alerta cuando se alcanza el tope global. AWS envía un
   # correo de confirmación de la suscripción la primera vez. Vacío = sin correo.
   alert_email: "jeiver.orejarena@unipaz.edu.co"
+
+# Métricas de uso (vistas, descargas, usuarios mensuales) en DynamoDB.
+metricas:
+  # Máximo de eventos contados por IP al día (anti-inflado de rankings). Alto a
+  # propósito: en el campus cientos de estudiantes comparten la misma IP pública.
+  eventos_por_ip_dia: 1000

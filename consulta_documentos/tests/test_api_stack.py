@@ -64,9 +64,10 @@ class ConsultaApiStackTest(unittest.TestCase):
             integ = self.body["paths"][path]["get"]["x-amazon-apigateway-integration"]
             self.assertEqual(integ["type"], "aws_proxy")
 
-    def test_only_get_methods(self):
+    def test_only_get_methods_except_visit_beacon(self):
         for path, ops in self.body["paths"].items():
-            self.assertEqual(set(ops) - {"get", "options"}, set(), path)
+            permitidos = {"post", "options"} if path == "/metricas/visita" else {"get", "options"}
+            self.assertEqual(set(ops) - permitidos, set(), path)
 
     def test_stage_throttling(self):
         self.t.has_resource_properties(
@@ -149,6 +150,37 @@ class ConsultaApiStackTest(unittest.TestCase):
             "AWS::SNS::Subscription",
             {"Protocol": "email", "Endpoint": "jeiver.orejarena@unipaz.edu.co"},
         )
+
+    def test_metricas_table_with_ranking_index(self):
+        self.t.has_resource_properties(
+            "AWS::DynamoDB::Table",
+            {
+                "TableName": "prod-unipaz-repositorio-metricas",
+                "BillingMode": "PAY_PER_REQUEST",
+                "TimeToLiveSpecification": {"AttributeName": "expira", "Enabled": True},
+                "PointInTimeRecoverySpecification": {"PointInTimeRecoveryEnabled": True},
+                "GlobalSecondaryIndexes": [
+                    Match.object_like(
+                        {
+                            "IndexName": "por_n",
+                            "KeySchema": [
+                                {"AttributeName": "pk", "KeyType": "HASH"},
+                                {"AttributeName": "n", "KeyType": "RANGE"},
+                            ],
+                        }
+                    )
+                ],
+            },
+        )
+        self.t.has_resource("AWS::DynamoDB::Table", {"DeletionPolicy": "Retain"})
+
+    def test_metricas_routes_public(self):
+        self.assertEqual(set(self.body["paths"]["/metricas"]), {"get", "options"})
+        self.assertEqual(set(self.body["paths"]["/metricas/visita"]), {"post", "options"})
+        self.assertEqual(set(self.body["paths"]["/trabajos/{id}/abrir"]), {"get", "options"})
+        for path in ("/metricas", "/metricas/visita", "/trabajos/{id}/abrir"):
+            for op in self.body["paths"][path].values():
+                self.assertNotIn("security", op)
 
     def test_download_route_is_public_get(self):
         ops = self.body["paths"]["/trabajos/{id}/descarga"]
